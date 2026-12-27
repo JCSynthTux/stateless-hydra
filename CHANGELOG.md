@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v0.5.4 (2026-12-27)
+
+### Bug Fixes
+
+- **logging**: Add DEBUG diagnostics for indexer queries
+  ([`6762d3f`](https://github.com/JCSynthTux/stateless-hydra/commit/6762d3f5c1ada72ced646d8e59ad7d5cf7e78eaf))
+
+log_level: DEBUG previously produced no extra output on the indexer query path because the client
+  and routes logged only warnings, and httpx/httpcore are pinned to WARNING to avoid leaking apikey.
+
+Add secret-safe DEBUG logs per upstream request (indexer, host/path, query parameter names, status,
+  elapsed) and per search/details/getnzb call with per-indexer outcome, plus a one-line INFO search
+  summary. The apikey redaction filter now also applies to root handlers.
+
+
 ## v0.5.3 (2026-10-23)
 
 ### Bug Fixes
