@@ -477,15 +477,20 @@ class _ApiKeyRedactionFilter(logging.Filter):
     Uvicorn's access logger writes the full request line, query string
     included, so a client's ``apikey`` would otherwise be written to
     stdout/stderr (and on to any log shipper) in cleartext on every request.
-    The filter rewrites the record's arguments/message before formatting. It
-    also protects the app's own records if they ever embed a request URL.
+    The filter rewrites the record's message and arguments before formatting.
+    It is installed on ``uvicorn.access`` and on the root logger/handlers so
+    any app logger's accidental URL leak is scrubbed too.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(self._redact(arg) for arg in record.args)
-        elif isinstance(record.args, dict):
-            record.args = {key: self._redact(value) for key, value in record.args.items()}
+        # Only rewrite the message template when no formatting arguments are
+        # present: rewriting a ``%s`` placeholder in a template would break the
+        # later ``record.getMessage()`` substitution.
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(self._redact(arg) for arg in record.args)
+            elif isinstance(record.args, dict):
+                record.args = {key: self._redact(value) for key, value in record.args.items()}
         elif isinstance(record.msg, str):
             record.msg = self._redact(record.msg)
         return True
@@ -497,11 +502,19 @@ class _ApiKeyRedactionFilter(logging.Filter):
         return value
 
 
-def _install_access_log_redaction() -> None:
-    """Attach the apikey-scrubbing filter to uvicorn's access logger once."""
+def _install_log_redaction() -> None:
+    """Attach the apikey-scrubbing filter to uvicorn and the root log path."""
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(existing, _ApiKeyRedactionFilter) for existing in access_logger.filters):
         access_logger.addFilter(_ApiKeyRedactionFilter())
+    root_logger = logging.getLogger()
+    if not any(isinstance(existing, _ApiKeyRedactionFilter) for existing in root_logger.filters):
+        root_logger.addFilter(_ApiKeyRedactionFilter())
+    # A filter on the root logger only sees records logged directly through it;
+    # propagated child records are filtered on the root handlers instead.
+    for handler in root_logger.handlers:
+        if not any(isinstance(existing, _ApiKeyRedactionFilter) for existing in handler.filters):
+            handler.addFilter(_ApiKeyRedactionFilter())
 
 
 def setup_logging(settings: AppSettings, *, force: bool = False) -> None:
@@ -514,8 +527,9 @@ def setup_logging(settings: AppSettings, *, force: bool = False) -> None:
 
     ``httpx``/``httpcore`` are pinned to ``WARNING``: at ``INFO`` httpx logs the
     full request URL, which would leak upstream indexer API keys into the logs.
-    Uvicorn's access logger is additionally filtered so client ``apikey`` query
-    values never reach the logs (see :class:`_ApiKeyRedactionFilter`).
+    The apikey-scrubbing filter is attached to ``uvicorn.access`` and the root
+    logger/handlers so no logger can emit an ``apikey`` query value (see
+    :class:`_ApiKeyRedactionFilter`).
     """
     logging.basicConfig(
         level=settings.log_level.upper(),
@@ -525,4 +539,4 @@ def setup_logging(settings: AppSettings, *, force: bool = False) -> None:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    _install_access_log_redaction()
+    _install_log_redaction()

@@ -6,6 +6,9 @@ Fixtures live in this file because ``tests/conftest.py`` is owned by a later tas
 
 from __future__ import annotations
 
+import logging
+import re
+
 import httpx
 import pytest
 
@@ -177,6 +180,136 @@ async def test_search_raises_indexer_error_on_timeout(make_client, respx_mock, t
 
     assert excinfo.value.status_code is None
     assert "timed out" in str(excinfo.value)
+
+
+# --- diagnostic logging -------------------------------------------------------
+
+
+class _RawLogHandler(logging.Handler):
+    """Capture formatted messages before the redacted root handlers run."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.entries: list[tuple[str, int, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Format at capture time: a later root-handler filter may mutate the
+        # shared record's args.
+        self.entries.append((record.name, record.levelno, record.getMessage()))
+
+
+@pytest.fixture
+def raw_logs():
+    """Capture raw ``stateless_hydra.*`` records above the redacted root."""
+    logger = logging.getLogger("stateless_hydra")
+    handler = _RawLogHandler()
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield handler.entries
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+
+def _client_messages(raw_logs) -> list[str]:
+    return [
+        message for name, _level, message in raw_logs if name == "stateless_hydra.indexer_client"
+    ]
+
+
+def _assert_no_key_leak(messages, secrets: tuple[str, ...] = (API_KEY,)) -> None:
+    """Assert no captured message leaks a secret value."""
+    for message in messages:
+        for secret in secrets:
+            assert secret not in message
+        # A querystring ``apikey=`` value must never be logged (the redacted
+        # placeholder is the only permitted right-hand side).
+        assert not re.search(r"apikey=(?!REDACTED)[^&\s,;)\]]+", message, re.IGNORECASE), message
+
+
+async def test_search_debug_logs_request_and_response_without_key(
+    make_client, respx_mock, raw_logs
+):
+    respx_mock.get(f"{BASE}/api").mock(return_value=httpx.Response(200, text="<rss>ok</rss>"))
+    client = make_client()
+
+    await client.search({"t": "search", "q": "ubuntu", "limit": "10"})
+
+    messages = _client_messages(raw_logs)
+    request_lines = [message for message in messages if " request:" in message]
+    response_lines = [message for message in messages if " response:" in message]
+    assert len(request_lines) == 1
+    assert "indexer ix" in request_lines[0]
+    assert "method=GET" in request_lines[0]
+    assert "https://api.example.invalid/api" in request_lines[0]
+    assert "params=[t, q, limit, apikey]" in request_lines[0]
+    assert "api_key_attached=True" in request_lines[0]
+    assert "key_ref=ix" in request_lines[0]
+    # Query values must never be logged, only parameter names.
+    assert "ubuntu" not in request_lines[0]
+    assert len(response_lines) == 1
+    assert "indexer ix" in response_lines[0]
+    assert "status=200" in response_lines[0]
+    assert "elapsed_ms=" in response_lines[0]
+    _assert_no_key_leak([message for _name, _level, message in raw_logs])
+
+
+async def test_fetch_debug_logs_request_and_response_without_key(make_client, respx_mock, raw_logs):
+    respx_mock.get(f"{BASE}/payload").mock(return_value=httpx.Response(200, content=b"payload"))
+    client = make_client()
+
+    await client.fetch(f"{BASE}/payload", expected_origin=ORIGIN)
+
+    messages = _client_messages(raw_logs)
+    assert any(" request:" in message and "/payload" in message for message in messages)
+    assert any(" response:" in message and "status=200" in message for message in messages)
+    _assert_no_key_leak([message for _name, _level, message in raw_logs])
+
+
+async def test_fetch_debug_log_scrubs_key_embedded_in_path(make_client, respx_mock, raw_logs):
+    url = f"{BASE}/getnzb/{API_KEY}/release.nzb"
+    respx_mock.get(url).mock(return_value=httpx.Response(200, content=b"payload"))
+    client = make_client()
+
+    await client.fetch(url, expected_origin=ORIGIN)
+
+    request_lines = [message for message in _client_messages(raw_logs) if " request:" in message]
+    assert len(request_lines) == 1
+    assert API_KEY not in request_lines[0]
+    assert "/getnzb/REDACTED/release.nzb" in request_lines[0]
+    _assert_no_key_leak([message for _name, _level, message in raw_logs])
+
+
+async def test_failed_search_logs_sanitized_exception_without_key(
+    make_client, respx_mock, raw_logs
+):
+    leaky = f"connection failed for https://api.example.invalid/api?apikey={API_KEY}&q=ubuntu"
+    respx_mock.get(f"{BASE}/api").mock(side_effect=httpx.ConnectError(leaky))
+    client = make_client()
+
+    with pytest.raises(IndexerError) as excinfo:
+        await client.search({"t": "search"})
+
+    assert API_KEY not in str(excinfo.value)
+    messages = _client_messages(raw_logs)
+    assert any("ConnectError" in message for message in messages)
+    assert any("apikey=REDACTED" in message for message in messages)
+    _assert_no_key_leak([message for _name, _level, message in raw_logs])
+
+
+async def test_search_logs_non_2xx_failure_without_key(make_client, respx_mock, raw_logs):
+    respx_mock.get(f"{BASE}/api").mock(return_value=httpx.Response(401, text="nope"))
+    client = make_client()
+
+    with pytest.raises(IndexerError):
+        await client.search({"t": "search"})
+
+    messages = _client_messages(raw_logs)
+    assert any("unexpected status 401" in message for message in messages)
+    assert any("status=401" in message for message in messages)
+    _assert_no_key_leak([message for _name, _level, message in raw_logs])
 
 
 # --- search redirects (audit F1) ---------------------------------------------

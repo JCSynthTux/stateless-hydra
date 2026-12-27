@@ -19,7 +19,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -212,6 +212,44 @@ def _dedupe_by_title(
     return deduped
 
 
+def _sanitized_params(params: Mapping[str, str]) -> dict[str, str]:
+    """Return query parameters safe for a DEBUG log line.
+
+    ``apikey`` is dropped outright, and a composed/legacy ``id`` is reduced to
+    its indexer prefix: a URL-shaped legacy guid may embed an upstream indexer
+    API key in its query string.
+    """
+    safe: dict[str, str] = {}
+    for key, value in params.items():
+        lowered = key.lower()
+        if lowered == "apikey":
+            continue
+        if lowered == "id":
+            prefix, sep, _ = value.partition(":")
+            safe[key] = f"{prefix}:REDACTED" if sep else "REDACTED"
+            continue
+        safe[key] = value
+    return safe
+
+
+def _indexer_outcome_summary(name: str, outcome: IndexerSearchResult) -> str:
+    """One compact per-indexer outcome fragment for the search DEBUG log."""
+    if outcome.obtained:
+        status = "ok"
+    elif outcome.limit_skipped:
+        status = "limit-skipped"
+    elif outcome.error_skipped:
+        status = "error-skipped"
+    else:
+        status = "unsupported"
+    if outcome.cache_hit is None:
+        cache = "-"
+    else:
+        cache = "hit" if outcome.cache_hit else "miss"
+    total = f" total={outcome.total}" if outcome.total is not None else ""
+    return f"{name}->{status} items={len(outcome.items)} cache={cache}{total}"
+
+
 def _enabled_owner(request: Request, indexer_name: str) -> bool:
     """Whether ``indexer_name`` exists and is enabled.
 
@@ -278,6 +316,9 @@ class IndexerSearchResult:
     # aggregated response can report the sum of upstream totals rather than the
     # number of items fetched. ``None`` when the indexer omitted it.
     total: int | None = None
+    # Diagnostic only: whether the first upstream request was a cache hit.
+    # ``None`` when the indexer was never queried (function unsupported).
+    cache_hit: bool | None = None
 
 
 @dataclass
@@ -287,6 +328,7 @@ class _UpstreamFetch:
     parsed: ParsedRss | None = None
     limit_skipped: bool = False
     error_skipped: bool = False
+    cache_hit: bool | None = None
 
 
 async def _fetch_indexer_response(
@@ -319,12 +361,15 @@ async def _fetch_indexer_response(
         parsed = _parse_or_none(name, cached, metrics)
         if parsed is not None:
             metrics.inc_cache_hit(name)
-            return _UpstreamFetch(parsed=parsed)
+            logger.debug("indexer %s cache hit", name)
+            return _UpstreamFetch(parsed=parsed, cache_hit=True)
+        logger.debug("indexer %s cache entry corrupt; refetching", name)
         # A corrupt cached body must not be re-served (and re-fail) until its
         # TTL expires: drop it and fall through to a fresh upstream fetch.
         await _delete_cached(name, key, app.state.cache)
 
     metrics.inc_cache_miss(name)
+    logger.debug("indexer %s cache miss", name)
     client_allowed = await app.state.limits.consume_for_client(
         request.state.apikey,
         LimitKind.API,
@@ -332,7 +377,8 @@ async def _fetch_indexer_response(
     )
     if not client_allowed:
         metrics.inc_limit_reached(name, LimitKind.API.value)
-        return _UpstreamFetch(limit_skipped=True)
+        logger.debug("indexer %s skipped: client api hit limit reached", name)
+        return _UpstreamFetch(limit_skipped=True, cache_hit=False)
 
     allowed = await app.state.limits.consume(name, LimitKind.API)
     await _update_limit_gauge(request, name, LimitKind.API)
@@ -346,28 +392,35 @@ async def _fetch_indexer_response(
             app.state.settings.per_client_api_hit_limit,
         )
         metrics.inc_limit_reached(name, LimitKind.API.value)
-        return _UpstreamFetch(limit_skipped=True)
+        logger.debug("indexer %s skipped: indexer api hit limit reached", name)
+        return _UpstreamFetch(limit_skipped=True, cache_hit=False)
 
     metrics.inc_api_hit(name)
     try:
         text = await client.search(params)
-    except IndexerError:
-        logger.warning("indexer %s search failed", name, exc_info=True)
+    except IndexerError as exc:
+        logger.warning(
+            "indexer %s search failed: %s: %s",
+            name,
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
         metrics.inc_error(name)
-        return _UpstreamFetch(error_skipped=True)
+        return _UpstreamFetch(error_skipped=True, cache_hit=False)
 
     # Parse before caching: a malformed response must not be cached and
     # re-served as a permanent error on every subsequent search.
     parsed = _parse_or_none(name, text, metrics)
     if parsed is None:
-        return _UpstreamFetch(error_skipped=True)
+        return _UpstreamFetch(error_skipped=True, cache_hit=False)
     # A cache write failure (Redis outage, OOM, ...) must not turn a successful
     # upstream response into an error: the results are still valid to serve.
     try:
         await app.state.cache.set(name, key, text, cache_ttl)
     except Exception:
         logger.warning("indexer %s cache write failed", name, exc_info=True)
-    return _UpstreamFetch(parsed=parsed)
+    return _UpstreamFetch(parsed=parsed, cache_hit=False)
 
 
 async def _delete_cached(name: str, key: str, cache: QueryCache) -> None:
@@ -428,6 +481,7 @@ async def _query_indexer(
         return IndexerSearchResult(
             limit_skipped=first.limit_skipped,
             error_skipped=first.error_skipped,
+            cache_hit=first.cache_hit,
         )
 
     parsed = first.parsed
@@ -461,6 +515,7 @@ async def _query_indexer(
         items=items,
         obtained=True,
         total=total,
+        cache_hit=first.cache_hit,
     )
 
 
@@ -486,16 +541,25 @@ async def _query_indexers(
     limit: int,
     offset: int,
     filter_name: str | None,
-) -> tuple[list[tuple[str, ResultItem]], bool, int, int, int | None]:
+) -> tuple[
+    list[tuple[str, ResultItem]],
+    bool,
+    int,
+    int,
+    int | None,
+    list[tuple[str, IndexerSearchResult]],
+]:
     """Fan out a search across eligible indexers concurrently and collect items.
 
     Returns ``(merged, results_obtained, limit_skips, error_skips,
-    upstream_total)``. All eligible indexers are queried in parallel; results
-    are merged in configuration order so the final response is byte-for-byte
-    deterministic. ``upstream_total`` is the sum of the channel-level ``total``
-    values reported by successful indexers, or ``None`` when none reported one
-    (so the caller can fall back to the fetched item count). The client's
-    ``offset`` is threaded through so each indexer can fetch a second page.
+    upstream_total, named_outcomes)``. All eligible indexers are queried in
+    parallel; results are merged in configuration order so the final response
+    is byte-for-byte deterministic. ``upstream_total`` is the sum of the
+    channel-level ``total`` values reported by successful indexers, or ``None``
+    when none reported one (so the caller can fall back to the fetched item
+    count). ``named_outcomes`` pairs each queried indexer's name with its
+    outcome for the caller's DEBUG summary. The client's ``offset`` is threaded
+    through so each indexer can fetch a second page.
     """
     app = request.app
 
@@ -516,7 +580,9 @@ async def _query_indexers(
     error_skips = 0
     # Merge in configuration order (gather preserves it) before the downstream
     # pubDate sort, matching the previous sequential fan-out exactly.
+    named_outcomes: list[tuple[str, IndexerSearchResult]] = []
     for indexer, outcome in zip(eligible, outcomes, strict=True):
+        named_outcomes.append((indexer.name, outcome))
         merged.extend((indexer.name, item) for item in outcome.items)
         results_obtained = results_obtained or outcome.obtained
         limit_skips += outcome.limit_skipped
@@ -524,7 +590,7 @@ async def _query_indexers(
 
     totals = [outcome.total for outcome in outcomes if outcome.total is not None]
     upstream_total = sum(totals) if totals else None
-    return merged, results_obtained, limit_skips, error_skips, upstream_total
+    return merged, results_obtained, limit_skips, error_skips, upstream_total, named_outcomes
 
 
 def _parse_or_none(name: str, text: str, metrics: Metrics) -> ParsedRss | None:
@@ -559,6 +625,12 @@ def _parse_or_none(name: str, text: str, metrics: Metrics) -> ParsedRss | None:
 async def _handle_search(request: Request, function: str, o: str) -> Response:
     query = request.query_params
     metrics = request.app.state.metrics
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "search start: function=%s params=%s",
+            function,
+            _sanitized_params(dict(query)),
+        )
 
     if not any(query.get(param) for param in _SEARCH_PARAMS):
         raise NewznabError(200, "Missing query parameter q (or other search parameter)")
@@ -574,7 +646,18 @@ async def _handle_search(request: Request, function: str, o: str) -> Response:
         try:
             return _render(render_results([], 0, 0, o), o)
         finally:
-            metrics.observe_search_duration(function, time.monotonic() - start)
+            elapsed = time.monotonic() - start
+            metrics.observe_search_duration(function, elapsed)
+            logger.debug(
+                "search end: function=%s elapsed_ms=%.1f total=0 items=0 indexers=[]",
+                function,
+                elapsed * 1000,
+            )
+            logger.info(
+                "search complete: function=%s indexers=0 succeeded=0 total=0 elapsed_ms=%.1f",
+                function,
+                elapsed * 1000,
+            )
 
     forwarded: dict[str, str] = {}
     for key, value in query.multi_items():
@@ -592,13 +675,48 @@ async def _handle_search(request: Request, function: str, o: str) -> Response:
     metrics.inc_search(function)
     start = time.monotonic()
     try:
-        merged, results_obtained, limit_skips, error_skips, upstream_total = await _query_indexers(
-            request, function, forwarded, limit, offset, filter_name
-        )
+        (
+            merged,
+            results_obtained,
+            limit_skips,
+            error_skips,
+            upstream_total,
+            named_outcomes,
+        ) = await _query_indexers(request, function, forwarded, limit, offset, filter_name)
     finally:
         metrics.observe_search_duration(function, time.monotonic() - start)
 
+    elapsed = time.monotonic() - start
+
+    def _log_search_end(total: int) -> None:
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "search end: function=%s elapsed_ms=%.1f total=%s items=%d limit_skips=%d "
+                "error_skips=%d indexers=[%s]",
+                function,
+                elapsed * 1000,
+                total,
+                len(merged),
+                limit_skips,
+                error_skips,
+                ", ".join(
+                    _indexer_outcome_summary(name, outcome) for name, outcome in named_outcomes
+                ),
+            )
+        if logger.isEnabledFor(logging.INFO):
+            queried = sum(1 for _, outcome in named_outcomes if outcome.cache_hit is not None)
+            succeeded = sum(1 for _, outcome in named_outcomes if outcome.obtained)
+            logger.info(
+                "search complete: function=%s indexers=%d succeeded=%d total=%s elapsed_ms=%.1f",
+                function,
+                queried,
+                succeeded,
+                total,
+                elapsed * 1000,
+            )
+
     if not results_obtained:
+        _log_search_end(upstream_total if upstream_total is not None else len(merged))
         if limit_skips > 0:
             raise NewznabError(910)
         if error_skips > 0:
@@ -610,6 +728,7 @@ async def _handle_search(request: Request, function: str, o: str) -> Response:
         ordered = _dedupe_by_title(ordered)
 
     total = upstream_total if upstream_total is not None else len(ordered)
+    _log_search_end(total)
     page = ordered[offset : offset + limit]
     items = []
     for name, item in page:
@@ -634,170 +753,243 @@ async def _handle_search(request: Request, function: str, o: str) -> Response:
 async def _handle_details(request: Request) -> Response:
     app = request.app
     metrics = app.state.metrics
-    item_id = request.query_params.get("id")
-    if not item_id:
-        raise NewznabError(200, "Missing parameter: id")
+    started = time.monotonic()
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "details start: function=details params=%s",
+            _sanitized_params(dict(request.query_params)),
+        )
+    indexer_name = "-"
+    outcome = "error"
+    try:
+        item_id = request.query_params.get("id")
+        if not item_id:
+            outcome = "error:missing-id"
+            raise NewznabError(200, "Missing parameter: id")
 
-    split = split_guid(item_id)
-    if split is None:
-        raise NewznabError(300, "No such item")
-    indexer_name, original_guid = split
-    if not _enabled_owner(request, indexer_name):
-        raise NewznabError(300, "No such item")
-    client = app.state.clients[indexer_name]
-    # Details is rebuilt against the configured host; hold any redirect to that
-    # same origin so a compromised/hostile upstream cannot bounce us elsewhere.
-    expected_origin = origin_of(app.state.indexers[indexer_name].host)
+        split = split_guid(item_id)
+        if split is None:
+            outcome = "error:invalid-guid"
+            raise NewznabError(300, "No such item")
+        indexer_name, original_guid = split
+        if not _enabled_owner(request, indexer_name):
+            outcome = "error:unknown-indexer"
+            raise NewznabError(300, "No such item")
+        client = app.state.clients[indexer_name]
+        # Details is rebuilt against the configured host; hold any redirect to
+        # that same origin so a compromised/hostile upstream cannot bounce us
+        # elsewhere.
+        expected_origin = origin_of(app.state.indexers[indexer_name].host)
 
-    # Charge the caller's daily envelope before the indexer's shared budget: an
-    # exhausted client is refused with 910 (the same answer as an exhausted API
-    # budget) without spending a hit its peers could still use. Repeated
-    # ``t=details`` calls are otherwise an unthrottled way to exhaust an
-    # indexer's quota.
-    client_allowed = await app.state.limits.consume_for_client(
-        request.state.apikey,
-        LimitKind.API,
-        app.state.settings.per_client_api_hit_limit,
-    )
-    if not client_allowed:
-        metrics.inc_limit_reached(indexer_name, LimitKind.API.value)
-        raise NewznabError(910)
-
-    allowed = await app.state.limits.consume(indexer_name, LimitKind.API)
-    await _update_limit_gauge(request, indexer_name, LimitKind.API)
-    if not allowed:
-        # Refund the client unit charged above: the indexer budget refused the
-        # request before any upstream hit, so the client must not pay for it.
-        await app.state.limits.refund_for_client(
+        # Charge the caller's daily envelope before the indexer's shared budget:
+        # an exhausted client is refused with 910 (the same answer as an
+        # exhausted API budget) without spending a hit its peers could still
+        # use. Repeated ``t=details`` calls are otherwise an unthrottled way to
+        # exhaust an indexer's quota.
+        client_allowed = await app.state.limits.consume_for_client(
             request.state.apikey,
             LimitKind.API,
             app.state.settings.per_client_api_hit_limit,
         )
-        metrics.inc_limit_reached(indexer_name, LimitKind.API.value)
-        raise NewznabError(910)
-    metrics.inc_api_hit(indexer_name)
+        if not client_allowed:
+            metrics.inc_limit_reached(indexer_name, LimitKind.API.value)
+            outcome = "skipped:client-api-limit"
+            raise NewznabError(910)
 
-    try:
-        response = await client.fetch(
-            client.build_url({"t": "details", "id": original_guid}),
-            expected_origin=expected_origin,
-        )
-    except IndexerError:
-        logger.warning("indexer %s details failed", indexer_name, exc_info=True)
-        metrics.inc_error(indexer_name)
-        raise NewznabError(900) from None
+        allowed = await app.state.limits.consume(indexer_name, LimitKind.API)
+        await _update_limit_gauge(request, indexer_name, LimitKind.API)
+        if not allowed:
+            # Refund the client unit charged above: the indexer budget refused
+            # the request before any upstream hit, so the client must not pay
+            # for it.
+            await app.state.limits.refund_for_client(
+                request.state.apikey,
+                LimitKind.API,
+                app.state.settings.per_client_api_hit_limit,
+            )
+            metrics.inc_limit_reached(indexer_name, LimitKind.API.value)
+            outcome = "skipped:indexer-api-limit"
+            raise NewznabError(910)
+        metrics.inc_api_hit(indexer_name)
 
-    if response.status_code >= 400:
+        try:
+            response = await client.fetch(
+                client.build_url({"t": "details", "id": original_guid}),
+                expected_origin=expected_origin,
+            )
+        except IndexerError as exc:
+            logger.warning(
+                "indexer %s details failed: %s: %s",
+                indexer_name,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            metrics.inc_error(indexer_name)
+            outcome = f"error:{type(exc).__name__}"
+            raise NewznabError(900) from None
+
+        if response.status_code >= 400:
+            outcome = f"error:status={response.status_code}"
+            upstream_error = parse_upstream_error(response.content)
+            if upstream_error is not None:
+                outcome = f"error:upstream-code={upstream_error[0]}"
+                raise NewznabError(*upstream_error)
+            raise NewznabError(300 if response.status_code == 404 else 900)
         upstream_error = parse_upstream_error(response.content)
         if upstream_error is not None:
+            outcome = f"error:upstream-code={upstream_error[0]}"
             raise NewznabError(*upstream_error)
-        raise NewznabError(300 if response.status_code == 404 else 900)
-    upstream_error = parse_upstream_error(response.content)
-    if upstream_error is not None:
-        raise NewznabError(*upstream_error)
-    return Response(content=response.content, media_type=XML_MEDIA_TYPE)
+        outcome = f"ok status={response.status_code} bytes={len(response.content)}"
+        return Response(content=response.content, media_type=XML_MEDIA_TYPE)
+    finally:
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "details end: function=details indexer=%s outcome=%s elapsed_ms=%.1f",
+                indexer_name,
+                outcome,
+                (time.monotonic() - started) * 1000,
+            )
 
 
 async def _handle_getnzb(request: Request) -> Response:
     app = request.app
     metrics = app.state.metrics
-    item_id = request.query_params.get("id")
-    if not item_id:
-        raise NewznabError(200, "Missing parameter: id")
-
-    split = split_guid(item_id)
-    if split is None:
-        raise NewznabError(300, "No such item")
-    indexer_name, token = split
-    if not _enabled_owner(request, indexer_name):
-        raise NewznabError(300, "No such item")
-    owner = app.state.indexers[indexer_name]
-    client = app.state.clients[indexer_name]
-
-    if token.startswith(("http://", "https://")):
-        # Backward compatibility: guids issued before download tokens existed
-        # are upstream URLs (possibly carrying an indexer key). They are
-        # client-supplied, so only a URL on the owning indexer's own origin is
-        # honored; anything else would let any hydra API-key holder turn this
-        # pod into an SSRF proxy against its in-cluster network position.
-        if origin_of(token) != origin_of(owner.host):
-            raise NewznabError(300, "No such item")
-        upstream_url = token
-    else:
-        # New deterministic token: verify it for the indexer recovered from the
-        # composed guid and rebuild the upstream URL from the recovered guid. A
-        # token signed for a different indexer fails the HMAC tag, so it falls
-        # through to the legacy stored-token lookup below.
-        original_guid = verify(
-            request.app.state.settings.nzb_token_signing_key, indexer_name, token
+    started = time.monotonic()
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "getnzb start: function=getnzb params=%s",
+            _sanitized_params(dict(request.query_params)),
         )
-        if original_guid is not None:
-            upstream_url = _derive_download_url(owner, client, original_guid)
+    indexer_name = "-"
+    outcome = "error"
+    try:
+        item_id = request.query_params.get("id")
+        if not item_id:
+            outcome = "error:missing-id"
+            raise NewznabError(200, "Missing parameter: id")
+
+        split = split_guid(item_id)
+        if split is None:
+            outcome = "error:invalid-guid"
+            raise NewznabError(300, "No such item")
+        indexer_name, token = split
+        if not _enabled_owner(request, indexer_name):
+            outcome = "error:unknown-indexer"
+            raise NewznabError(300, "No such item")
+        owner = app.state.indexers[indexer_name]
+        client = app.state.clients[indexer_name]
+
+        if token.startswith(("http://", "https://")):
+            # Backward compatibility: guids issued before download tokens
+            # existed are upstream URLs (possibly carrying an indexer key).
+            # They are client-supplied, so only a URL on the owning indexer's
+            # own origin is honored; anything else would let any hydra API-key
+            # holder turn this pod into an SSRF proxy against its in-cluster
+            # network position.
+            if origin_of(token) != origin_of(owner.host):
+                outcome = "error:untrusted-url-guid"
+                raise NewznabError(300, "No such item")
+            upstream_url = token
         else:
-            # Legacy: resolve the opaque token to the upstream URL stored at
-            # search time by v0.4.5-era renders, until its TTL expires.
-            stored = _decode_nzb_token(await app.state.redis.get(_nzb_token_key(token)))
-            if stored is None or stored.get("indexer") != indexer_name:
-                raise NewznabError(300, "No such item (download token expired or unknown)")
-            upstream_url = stored.get("url")
-            if not isinstance(upstream_url, str) or not upstream_url:
-                raise NewznabError(300, "No such item (download token expired or unknown)")
+            # New deterministic token: verify it for the indexer recovered from
+            # the composed guid and rebuild the upstream URL from the recovered
+            # guid. A token signed for a different indexer fails the HMAC tag,
+            # so it falls through to the legacy stored-token lookup below.
+            original_guid = verify(
+                request.app.state.settings.nzb_token_signing_key, indexer_name, token
+            )
+            if original_guid is not None:
+                upstream_url = _derive_download_url(owner, client, original_guid)
+            else:
+                # Legacy: resolve the opaque token to the upstream URL stored
+                # at search time by v0.4.5-era renders, until its TTL expires.
+                stored = _decode_nzb_token(await app.state.redis.get(_nzb_token_key(token)))
+                if stored is None or stored.get("indexer") != indexer_name:
+                    outcome = "error:unknown-token"
+                    raise NewznabError(300, "No such item (download token expired or unknown)")
+                upstream_url = stored.get("url")
+                if not isinstance(upstream_url, str) or not upstream_url:
+                    outcome = "error:unknown-token"
+                    raise NewznabError(300, "No such item (download token expired or unknown)")
 
-    # Signed tokens rebuild a URL from an HMAC-covered guid, so its origin is the
-    # origin the indexer itself advertised; legacy stored URLs were written by a
-    # previous render. Either way the origin is known before the request, and
-    # redirects are held to it.
-    expected_origin = origin_of(upstream_url)
+        # Signed tokens rebuild a URL from an HMAC-covered guid, so its origin
+        # is the origin the indexer itself advertised; legacy stored URLs were
+        # written by a previous render. Either way the origin is known before
+        # the request, and redirects are held to it.
+        expected_origin = origin_of(upstream_url)
 
-    # Charge the caller's daily envelope before the indexer's shared budget: an
-    # exhausted client is refused with 930 (the same answer as an exhausted NZB
-    # budget) without spending a pull its peers could still use.
-    client_allowed = await app.state.limits.consume_for_client(
-        request.state.apikey,
-        LimitKind.NZB,
-        app.state.settings.per_client_nzb_pull_limit,
-    )
-    if not client_allowed:
-        metrics.inc_limit_reached(indexer_name, LimitKind.NZB.value)
-        raise NewznabError(930)
-
-    allowed = await app.state.limits.consume(indexer_name, LimitKind.NZB)
-    await _update_limit_gauge(request, indexer_name, LimitKind.NZB)
-    if not allowed:
-        # Refund the client unit charged above: the indexer's pull budget
-        # refused the request before any upstream hit, so it costs no quota.
-        await app.state.limits.refund_for_client(
+        # Charge the caller's daily envelope before the indexer's shared
+        # budget: an exhausted client is refused with 930 (the same answer as
+        # an exhausted NZB budget) without spending a pull its peers could
+        # still use.
+        client_allowed = await app.state.limits.consume_for_client(
             request.state.apikey,
             LimitKind.NZB,
             app.state.settings.per_client_nzb_pull_limit,
         )
-        metrics.inc_limit_reached(indexer_name, LimitKind.NZB.value)
-        raise NewznabError(930)
-    metrics.inc_nzb_pull(indexer_name)
+        if not client_allowed:
+            metrics.inc_limit_reached(indexer_name, LimitKind.NZB.value)
+            outcome = "skipped:client-nzb-limit"
+            raise NewznabError(930)
 
-    try:
-        response = await client.fetch(upstream_url, expected_origin=expected_origin)
-    except IndexerError:
-        logger.warning("indexer %s getnzb failed", indexer_name, exc_info=True)
-        metrics.inc_error(indexer_name)
-        raise NewznabError(900) from None
+        allowed = await app.state.limits.consume(indexer_name, LimitKind.NZB)
+        await _update_limit_gauge(request, indexer_name, LimitKind.NZB)
+        if not allowed:
+            # Refund the client unit charged above: the indexer's pull budget
+            # refused the request before any upstream hit, so it costs no
+            # quota.
+            await app.state.limits.refund_for_client(
+                request.state.apikey,
+                LimitKind.NZB,
+                app.state.settings.per_client_nzb_pull_limit,
+            )
+            metrics.inc_limit_reached(indexer_name, LimitKind.NZB.value)
+            outcome = "skipped:indexer-nzb-limit"
+            raise NewznabError(930)
+        metrics.inc_nzb_pull(indexer_name)
 
-    # An indexer may answer 200 (or an error status) with a Newznab error
-    # document instead of an NZB. Surface its code/description rather than
-    # streaming the error body as a fake NZB.
-    upstream_error = parse_upstream_error(response.content)
-    if upstream_error is not None:
-        logger.warning("indexer %s getnzb returned error %s", indexer_name, upstream_error[0])
-        metrics.inc_error(indexer_name)
-        raise NewznabError(*upstream_error)
+        try:
+            response = await client.fetch(upstream_url, expected_origin=expected_origin)
+        except IndexerError as exc:
+            logger.warning(
+                "indexer %s getnzb failed: %s: %s",
+                indexer_name,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            metrics.inc_error(indexer_name)
+            outcome = f"error:{type(exc).__name__}"
+            raise NewznabError(900) from None
 
-    if response.status_code >= 400:
-        raise NewznabError(300 if response.status_code == 404 else 900)
+        # An indexer may answer 200 (or an error status) with a Newznab error
+        # document instead of an NZB. Surface its code/description rather than
+        # streaming the error body as a fake NZB.
+        upstream_error = parse_upstream_error(response.content)
+        if upstream_error is not None:
+            logger.warning("indexer %s getnzb returned error %s", indexer_name, upstream_error[0])
+            metrics.inc_error(indexer_name)
+            outcome = f"error:upstream-code={upstream_error[0]}"
+            raise NewznabError(*upstream_error)
 
-    headers = {"Content-Disposition": f'attachment; filename="{_nzb_filename(token)}.nzb"'}
-    return StreamingResponse(
-        response.aiter_bytes(), media_type="application/x-nzb", headers=headers
-    )
+        if response.status_code >= 400:
+            outcome = f"error:status={response.status_code}"
+            raise NewznabError(300 if response.status_code == 404 else 900)
+
+        outcome = f"ok status={response.status_code} bytes={len(response.content)}"
+        headers = {"Content-Disposition": f'attachment; filename="{_nzb_filename(token)}.nzb"'}
+        return StreamingResponse(
+            response.aiter_bytes(), media_type="application/x-nzb", headers=headers
+        )
+    finally:
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "getnzb end: function=getnzb indexer=%s outcome=%s elapsed_ms=%.1f",
+                indexer_name,
+                outcome,
+                (time.monotonic() - started) * 1000,
+            )
 
 
 @router.get("/api")

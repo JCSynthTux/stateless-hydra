@@ -17,13 +17,17 @@ origin-checked and streamed through the same bounded body read.
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Mapping
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 
-from .config import DEFAULT_MAX_UPSTREAM_BODY_MIB, IndexerConfig
+from .config import _APIKEY_QUERY_PATTERN, DEFAULT_MAX_UPSTREAM_BODY_MIB, IndexerConfig
 from .exceptions import StatelessHydraError
+
+logger = logging.getLogger(__name__)
 
 # An ``(scheme, authority)`` pair identifying the one origin a request may reach.
 Origin = tuple[str, str]
@@ -67,6 +71,42 @@ def resolve_proxy_url(indexer: IndexerConfig, global_proxy_url: str | None) -> s
     ``None`` means no proxy is configured.
     """
     return indexer.proxy_url or global_proxy_url
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Scrub ``secret`` and any ``apikey=`` query value from diagnostic text."""
+    if secret:
+        text = text.replace(secret, "REDACTED")
+    return _APIKEY_QUERY_PATTERN.sub(r"\1REDACTED", text)
+
+
+def _sanitize_exception_text(exc: BaseException, secret: str) -> str:
+    """Return a log-safe exception message with any API key removed.
+
+    ``str(exc)`` of an httpx error can echo the requested URL; the configured
+    secret is replaced verbatim and any ``apikey=`` query value is scrubbed.
+    """
+    return _redact_secret(str(exc), secret)
+
+
+def _request_summary(url: str, api_key: str) -> tuple[str, list[str], bool]:
+    """Return ``(scheme://host/path, query param names, key_attached)``.
+
+    Only parameter *names* are returned: values (including ``apikey``) must
+    never reach the logs. The path is scrubbed because URL-shaped guids can
+    embed a key there (e.g. ``/getnzb/abc.nzb&r=<key>``). ``key_attached`` also
+    catches indexers that carry the key in a differently named argument.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable-url>", [], False
+    host = parts.netloc.rsplit("@", 1)[-1]
+    path = _redact_secret(parts.path, api_key)
+    summary = f"{parts.scheme}://{host}{path}"
+    param_names = [name for name, _ in parse_qsl(parts.query, keep_blank_values=True)]
+    key_attached = "apikey" in param_names or (bool(api_key) and api_key in parts.query)
+    return summary, param_names, key_attached
 
 
 def origin_of(url: str) -> Origin:
@@ -184,6 +224,11 @@ class IndexerClient:
         response = await self._follow_redirects(url, expected_origin)
 
         if response.status_code >= 400:
+            logger.debug(
+                "indexer %s request failed: error=IndexerError message=unexpected status %d",
+                self.name,
+                response.status_code,
+            )
             raise IndexerError(
                 self.name,
                 f"unexpected status {response.status_code}",
@@ -223,9 +268,10 @@ class IndexerClient:
         payload.
         """
         if origin_of(url) != expected_origin:
+            logger.debug("indexer %s request blocked: reason=untrusted-origin", self.name)
             raise IndexerError(self.name, "untrusted upstream origin", None)
         current_url = url
-        for _ in range(_MAX_REDIRECT_HOPS + 1):
+        for hop in range(_MAX_REDIRECT_HOPS + 1):
             response = await self._get(current_url)
             if not response.has_redirect_location:
                 return response
@@ -239,13 +285,24 @@ class IndexerClient:
             except httpx.InvalidURL as exc:
                 # ``InvalidURL`` is not an ``HTTPError``, so letting it escape
                 # would surface as a 500 instead of an indexer failure.
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "indexer %s redirect rejected: error=%s message=%s",
+                        self.name,
+                        type(exc).__name__,
+                        _sanitize_exception_text(exc, self._api_key),
+                    )
                 await response.aclose()
-                raise IndexerError(self.name, "invalid redirect location", None) from exc
+                raise IndexerError(self.name, "invalid redirect location", None) from None
             if origin_of(next_url) != expected_origin:
+                logger.debug(
+                    "indexer %s redirect blocked: reason=untrusted-origin hop=%d", self.name, hop
+                )
                 await response.aclose()
                 raise IndexerError(self.name, "redirect to untrusted host blocked", None)
             await response.aclose()
             current_url = next_url
+        logger.debug("indexer %s redirects exhausted: hops=%d", self.name, _MAX_REDIRECT_HOPS)
         raise IndexerError(self.name, "too many redirects", None)
 
     async def _get(self, url: str) -> httpx.Response:
@@ -264,6 +321,18 @@ class IndexerClient:
         ``_content`` populated from the bounded buffer, so callers keep the
         usual ``status_code``/``headers``/``content`` contract.
         """
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
+        if debug_enabled:
+            url_summary, param_names, key_attached = _request_summary(url, self._api_key)
+            logger.debug(
+                "indexer %s request: method=GET url=%s params=[%s] api_key_attached=%s key_ref=%s",
+                self.name,
+                url_summary,
+                ", ".join(param_names),
+                key_attached,
+                self._indexer.api_key_ref if key_attached else "-",
+            )
+        started = time.monotonic()
         try:
             request = self._client.build_request("GET", url)
             response = await self._client.send(
@@ -272,16 +341,93 @@ class IndexerClient:
                 follow_redirects=False,
             )
         except httpx.TimeoutException as exc:
-            raise IndexerError(self.name, f"request timed out: {exc}", None) from exc
+            detail = _sanitize_exception_text(exc, self._api_key)
+            if debug_enabled:
+                logger.debug(
+                    "indexer %s request timed out: error=%s message=%s url=%s elapsed_ms=%.1f",
+                    self.name,
+                    type(exc).__name__,
+                    detail,
+                    url_summary,
+                    (time.monotonic() - started) * 1000,
+                )
+            raise IndexerError(
+                self.name,
+                f"request timed out: {type(exc).__name__}: {detail}",
+                None,
+            ) from None
         except httpx.HTTPError as exc:
-            raise IndexerError(self.name, f"request failed: {exc}", None) from exc
+            detail = _sanitize_exception_text(exc, self._api_key)
+            if debug_enabled:
+                logger.debug(
+                    "indexer %s request failed: error=%s message=%s url=%s elapsed_ms=%.1f",
+                    self.name,
+                    type(exc).__name__,
+                    detail,
+                    url_summary,
+                    (time.monotonic() - started) * 1000,
+                )
+            raise IndexerError(
+                self.name,
+                f"request failed: {type(exc).__name__}: {detail}",
+                None,
+            ) from None
 
         try:
             await self._read_capped(response)
         except httpx.TimeoutException as exc:
-            raise IndexerError(self.name, f"request timed out: {exc}", None) from exc
+            detail = _sanitize_exception_text(exc, self._api_key)
+            if debug_enabled:
+                logger.debug(
+                    "indexer %s response read timed out: error=%s message=%s "
+                    "url=%s elapsed_ms=%.1f",
+                    self.name,
+                    type(exc).__name__,
+                    detail,
+                    url_summary,
+                    (time.monotonic() - started) * 1000,
+                )
+            raise IndexerError(
+                self.name,
+                f"request timed out: {type(exc).__name__}: {detail}",
+                None,
+            ) from None
         except httpx.HTTPError as exc:
-            raise IndexerError(self.name, f"request failed: {exc}", None) from exc
+            detail = _sanitize_exception_text(exc, self._api_key)
+            if debug_enabled:
+                logger.debug(
+                    "indexer %s response read failed: error=%s message=%s url=%s elapsed_ms=%.1f",
+                    self.name,
+                    type(exc).__name__,
+                    detail,
+                    url_summary,
+                    (time.monotonic() - started) * 1000,
+                )
+            raise IndexerError(
+                self.name,
+                f"request failed: {type(exc).__name__}: {detail}",
+                None,
+            ) from None
+        except IndexerError as exc:
+            if debug_enabled:
+                logger.debug(
+                    "indexer %s response rejected: error=%s message=%s url=%s elapsed_ms=%.1f",
+                    self.name,
+                    type(exc).__name__,
+                    exc,
+                    url_summary,
+                    (time.monotonic() - started) * 1000,
+                )
+            raise
+        else:
+            if debug_enabled:
+                logger.debug(
+                    "indexer %s response: status=%d url=%s elapsed_ms=%.1f",
+                    self.name,
+                    response.status_code,
+                    url_summary,
+                    (time.monotonic() - started) * 1000,
+                )
         finally:
             # Always release the stream/socket, including when the body read is
             # cancelled or fails with a non-httpx exception. ``aclose`` guards

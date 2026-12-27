@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 from datetime import UTC, datetime
 
@@ -21,7 +22,7 @@ from fastapi.testclient import TestClient
 from lxml import etree
 
 from stateless_hydra import tokens
-from stateless_hydra.config import AppSettings
+from stateless_hydra.config import AppSettings, setup_logging
 from stateless_hydra.exceptions import ConfigError
 from stateless_hydra.main import create_app
 
@@ -2144,6 +2145,143 @@ def test_unhandled_error_returns_newznab_900(settings, fake_redis):
     assert response.status_code == 200
     assert 'code="900"' in response.text
     assert "secret internals" not in response.text
+
+
+# --- diagnostic logging ------------------------------------------------------
+
+
+class _RawLogHandler(logging.Handler):
+    """Capture formatted messages before the redacted root handlers run."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.entries: list[tuple[str, int, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Format at capture time: a later root-handler filter may mutate the
+        # shared record's args.
+        self.entries.append((record.name, record.levelno, record.getMessage()))
+
+
+@pytest.fixture
+def raw_logs():
+    """Capture raw ``stateless_hydra.*`` records above the redacted root."""
+    logger = logging.getLogger("stateless_hydra")
+    handler = _RawLogHandler()
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield handler.entries
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+
+@respx.mock
+def test_search_debug_logs_start_end_and_per_indexer_outcome(client, sample_rss, raw_logs):
+    respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params={"t": "search", "q": "ubuntu", "apikey": KEY})
+
+    assert response.status_code == 200
+    route_entries = [
+        (level, message)
+        for name, level, message in raw_logs
+        if name == "stateless_hydra.api.routes"
+    ]
+    debug_messages = [message for level, message in route_entries if level == logging.DEBUG]
+    start_lines = [message for message in debug_messages if message.startswith("search start:")]
+    end_lines = [message for message in debug_messages if message.startswith("search end:")]
+    assert len(start_lines) == 1
+    assert "function=search" in start_lines[0]
+    assert "q': 'ubuntu" in start_lines[0]
+    assert "apikey" not in start_lines[0]
+    assert len(end_lines) == 1
+    assert "function=search" in end_lines[0]
+    assert "nzbgeek->ok items=2 cache=miss" in end_lines[0]
+    assert "slug->ok items=2 cache=miss" in end_lines[0]
+    assert "total=4" in end_lines[0]
+    assert "items=4" in end_lines[0]
+    assert "elapsed_ms=" in end_lines[0]
+    info_lines = [
+        message
+        for level, message in route_entries
+        if level == logging.INFO and message.startswith("search complete:")
+    ]
+    assert len(info_lines) == 1
+    assert "function=search" in info_lines[0]
+    assert "indexers=2" in info_lines[0]
+    assert "succeeded=2" in info_lines[0]
+    assert "total=4" in info_lines[0]
+    # The normal path must not warn or error.
+    assert not [level for level, _message in route_entries if level >= logging.WARNING]
+    # No raw record anywhere may contain the client or upstream indexer secrets.
+    for _name, _level, message in raw_logs:
+        for secret in (KEY, "geek-secret", "slug-secret"):
+            assert secret not in message
+        assert not re.search(r"apikey=(?!REDACTED)[^&\s,;)\]]+", message, re.IGNORECASE)
+
+
+@respx.mock
+def test_details_and_getnzb_debug_logs_are_secret_safe(client, raw_logs):
+    respx.get(GEEK, params={"t": "details", "id": "xyz"}).mock(
+        return_value=httpx.Response(200, text="<rss><channel/></rss>")
+    )
+    respx.get(GEEK, params={"t": "getnzb", "id": "guid-one"}).mock(
+        return_value=httpx.Response(200, content=b"nzb-bytes")
+    )
+    token = tokens.sign("test-signing-key-0123456789abcdef", "nzbgeek", "guid-one")
+
+    details = client.get(API, params={"t": "details", "id": "nzbgeek:xyz", "apikey": KEY})
+    download = client.get(API, params={"t": "getnzb", "id": f"nzbgeek:{token}", "apikey": KEY})
+
+    assert details.status_code == 200
+    assert download.status_code == 200
+    assert download.content == b"nzb-bytes"
+    route_messages = [
+        message
+        for name, level, message in raw_logs
+        if name == "stateless_hydra.api.routes" and level == logging.DEBUG
+    ]
+    details_start = [message for message in route_messages if message.startswith("details start:")]
+    details_end = [message for message in route_messages if message.startswith("details end:")]
+    getnzb_start = [message for message in route_messages if message.startswith("getnzb start:")]
+    getnzb_end = [message for message in route_messages if message.startswith("getnzb end:")]
+    assert len(details_start) == len(details_end) == 1
+    assert "indexer=nzbgeek outcome=ok status=200" in details_end[0]
+    assert "elapsed_ms=" in details_end[0]
+    assert "nzbgeek:REDACTED" in details_start[0]
+    assert len(getnzb_start) == len(getnzb_end) == 1
+    assert "indexer=nzbgeek outcome=ok status=200" in getnzb_end[0]
+    assert "elapsed_ms=" in getnzb_end[0]
+    for _name, _level, message in raw_logs:
+        for secret in (KEY, "geek-secret", token):
+            assert secret not in message
+        assert not re.search(r"apikey=(?!REDACTED)[^&\s,;)\]]+", message, re.IGNORECASE)
+
+
+def test_raw_log_capture_is_pre_redaction():
+    """The raw capture used above must see a key the root filter would scrub."""
+    setup_logging(
+        AppSettings(
+            log_level="CRITICAL", nzb_token_signing_key="test-signing-key-0123456789abcdef"
+        ),
+        force=False,
+    )
+    logger = logging.getLogger("stateless_hydra")
+    handler = _RawLogHandler()
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        logger.warning("leak %s", "https://upstream.invalid/api?apikey=rawsecret")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+    assert handler.entries
+    assert "rawsecret" in handler.entries[0][2]
 
 
 # --- configuration -----------------------------------------------------------

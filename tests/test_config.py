@@ -808,3 +808,82 @@ def test_setup_logging_installs_access_log_filter_once():
 
     filters = [f for f in logger.filters if isinstance(f, _ApiKeyRedactionFilter)]
     assert len(filters) == 1
+
+
+def test_redaction_filter_redacts_args_from_non_access_logger():
+    record = logging.LogRecord(
+        name="stateless_hydra.api.routes",
+        level=logging.DEBUG,
+        pathname=__file__,
+        lineno=1,
+        msg="proxying %s",
+        args=("https://upstream.invalid/api?q=x&apikey=msgsecret",),
+        exc_info=None,
+    )
+
+    assert _ApiKeyRedactionFilter().filter(record) is True
+
+    rendered = record.getMessage()
+    assert "msgsecret" not in rendered
+    assert "apikey=REDACTED" in rendered
+    assert "https://upstream.invalid/api?q=x" in rendered
+
+
+def test_redaction_filter_redacts_plain_message_from_non_access_logger():
+    record = logging.LogRecord(
+        name="stateless_hydra.api.routes",
+        level=logging.DEBUG,
+        pathname=__file__,
+        lineno=1,
+        msg="proxying https://upstream.invalid/api?apikey=msgsecret",
+        args=None,
+        exc_info=None,
+    )
+
+    _ApiKeyRedactionFilter().filter(record)
+
+    assert "msgsecret" not in record.getMessage()
+    assert "apikey=REDACTED" in record.getMessage()
+
+
+def test_setup_logging_installs_redaction_filter_on_root_handlers_once():
+    for _ in range(2):
+        setup_logging(
+            AppSettings(log_level="CRITICAL", nzb_token_signing_key=_TEST_SIGNING_KEY),
+            force=False,
+        )
+
+    root = logging.getLogger()
+    root_filters = [f for f in root.filters if isinstance(f, _ApiKeyRedactionFilter)]
+    assert len(root_filters) == 1
+    assert root.handlers
+    for handler in root.handlers:
+        handler_filters = [f for f in handler.filters if isinstance(f, _ApiKeyRedactionFilter)]
+        assert len(handler_filters) == 1
+
+
+class _CapturingHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def test_root_style_handler_redacts_stateless_hydra_record():
+    logger = logging.getLogger("stateless_hydra")
+    handler = _CapturingHandler()
+    handler.addFilter(_ApiKeyRedactionFilter())
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        logger.warning("leak %s", "https://upstream.invalid/api?apikey=rawsecret")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+    assert handler.messages
+    assert "rawsecret" not in handler.messages[0]
+    assert "apikey=REDACTED" in handler.messages[0]
