@@ -128,9 +128,12 @@ _SERVER_INFO: dict[str, str] = {
 
 # Newznab search function -> (rendered element name, supported params). The
 # dict order defines the order of the ``<searching>`` children.
+# TV searches must advertise ``tvdbid``/``imdbid``: clients such as AIOStreams
+# only issue ID-based TV searches when caps list those params, and otherwise
+# fall back to a plain text query that yields unusable results.
 _SEARCH_FUNCTIONS: dict[str, tuple[str, str]] = {
     "search": ("search", "q"),
-    "tvsearch": ("tv-search", "q,season,ep"),
+    "tvsearch": ("tv-search", "q,tvdbid,imdbid,season,ep"),
     "movie": ("movie-search", "q,imdbid,tmdbid"),
     "music": ("music-search", "q,album,artist,label,track,year,genre"),
     "book": ("book-search", "q,title,author"),

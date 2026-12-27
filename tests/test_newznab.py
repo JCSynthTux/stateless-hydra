@@ -223,7 +223,7 @@ def test_render_caps_only_advertises_requested_search_types():
     tags = [child.tag for child in searching]
     assert tags == ["search", "tv-search"]
     assert searching.find("search").get("supportedParams") == "q"
-    assert searching.find("tv-search").get("supportedParams") == "q,season,ep"
+    assert searching.find("tv-search").get("supportedParams") == "q,tvdbid,imdbid,season,ep"
     assert searching.find("movie-search") is None
     assert searching.find("music-search") is None
     assert searching.find("book-search") is None
@@ -281,7 +281,7 @@ def test_render_caps_json_exact_shape():
     }
     assert caps["caps"]["searching"]["tv-search"] == {
         "available": "yes",
-        "supportedParams": "q,season,ep",
+        "supportedParams": "q,tvdbid,imdbid,season,ep",
     }
 
     tv = next(c for c in caps["caps"]["categories"] if c["id"] == "5000")

@@ -204,6 +204,21 @@ def test_caps_xml(client):
     assert "tv-search" in response.text
 
 
+def test_caps_xml_advertises_tv_and_movie_id_params(client):
+    response = client.get(API, params={"t": "caps", "apikey": KEY})
+
+    assert response.status_code == 200
+    root = etree.fromstring(response.content)
+    searching = root.find("searching")
+    assert searching is not None
+    tv = searching.find("tv-search")
+    assert tv is not None
+    assert tv.get("supportedParams") == "q,tvdbid,imdbid,season,ep"
+    movie = searching.find("movie-search")
+    assert movie is not None
+    assert movie.get("supportedParams") == "q,imdbid,tmdbid"
+
+
 def test_caps_json(client):
     response = client.get(API, params={"t": "caps", "apikey": KEY, "o": "json"})
 
@@ -523,6 +538,122 @@ def test_search_strips_tt_prefix_from_imdbid(client, sample_rss):
     assert response.status_code == 200
     assert _items(response.text)
     assert geek.calls[0].request.url.params.get("imdbid") == "0903747"
+
+
+@respx.mock
+def test_tvsearch_with_only_tvdbid_is_accepted_and_forwarded(client, sample_rss):
+    geek = respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    slug = respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params={"t": "tvsearch", "tvdbid": "123456", "apikey": KEY})
+
+    assert response.status_code == 200
+    assert "Missing query parameter" not in response.text
+    assert _items(response.text)
+    geek_params = dict(geek.calls[0].request.url.params)
+    assert geek_params.get("tvdbid") == "123456"
+    assert geek_params.get("t") == "tvsearch"
+    assert "imdbid" not in geek_params
+    # An indexer that only advertises plain search still receives the id, with
+    # the function downgraded to ``search``.
+    slug_params = dict(slug.calls[0].request.url.params)
+    assert slug_params.get("tvdbid") == "123456"
+    assert slug_params.get("t") == "search"
+
+
+def test_tvsearch_without_query_or_id_yields_200(client):
+    response = client.get(API, params={"t": "tvsearch", "apikey": KEY})
+
+    assert response.status_code == 200
+    assert 'code="200"' in response.text
+
+
+@pytest.mark.parametrize(
+    ("param", "value"),
+    [("rid", "12345"), ("tmdbid", "67890")],
+)
+@respx.mock
+def test_tvsearch_with_only_non_imdb_id_is_accepted_and_forwarded(client, sample_rss, param, value):
+    geek = respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params={"t": "tvsearch", param: value, "apikey": KEY})
+
+    assert response.status_code == 200
+    assert "Missing query parameter" not in response.text
+    assert _items(response.text)
+    geek_params = dict(geek.calls[0].request.url.params)
+    assert geek_params.get(param) == value
+    assert geek_params.get("t") == "tvsearch"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"t": "tvsearch", "imdbid": "0903747", "apikey": KEY},
+        {"t": "tvsearch", "q": "breaking bad", "apikey": KEY},
+        {"t": "search", "imdbid": "0903747", "apikey": KEY},
+    ],
+)
+@respx.mock
+def test_search_accepts_id_param_without_q(client, sample_rss, params):
+    geek = respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params=params)
+
+    assert response.status_code == 200
+    assert "Missing query parameter" not in response.text
+    assert _items(response.text)
+    geek_params = dict(geek.calls[0].request.url.params)
+    if "imdbid" in params:
+        assert geek_params.get("imdbid") == "0903747"
+    if "q" not in params:
+        # An omitted ``q`` must not be forwarded as an empty query term.
+        assert "q" not in geek_params
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"t": "search", "season": "1", "apikey": KEY},
+        {"t": "search", "ep": "2", "apikey": KEY},
+        {"t": "tvsearch", "season": "1", "ep": "2", "apikey": KEY},
+    ],
+)
+@respx.mock
+def test_search_with_only_season_or_ep_remains_accepted(client, sample_rss, params):
+    respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params=params)
+
+    assert response.status_code == 200
+    assert "Missing query parameter" not in response.text
+    assert _items(response.text)
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"t": "book", "year": "2020", "apikey": KEY}, ("year", "2020")),
+        ({"t": "music", "title": "x", "apikey": KEY}, ("title", "x")),
+    ],
+)
+@respx.mock
+def test_cross_category_search_params_are_accepted_and_forwarded(
+    client, sample_rss, params, expected
+):
+    geek = respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params=params)
+
+    assert response.status_code == 200
+    assert "Missing query parameter" not in response.text
+    assert _items(response.text)
+    name, value = expected
+    assert dict(geek.calls[0].request.url.params).get(name) == value
 
 
 @pytest.mark.parametrize(
