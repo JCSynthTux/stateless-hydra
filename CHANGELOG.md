@@ -1,6 +1,18 @@
 # CHANGELOG
 
 
+## v0.5.5 (2026-12-27)
+
+### Bug Fixes
+
+- **caps**: Advertise tvdbid and imdbid for tv-search
+  ([`af2c9b5`](https://github.com/JCSynthTux/stateless-hydra/commit/af2c9b530f1216428eaf67a852c6ca179fa05cc6))
+
+Clients such as AIOStreams choose between ID-based and text query TV search from the caps
+  supportedParams list. Without tvdbid/imdbid the app was only queried with a plain text search.
+  Both parameters were already accepted and forwarded; only the advertised capability changed.
+
+
 ## v0.5.4 (2026-12-27)
 
 ### Bug Fixes
