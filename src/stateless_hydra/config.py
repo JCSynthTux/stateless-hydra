@@ -91,7 +91,10 @@ class IndexerConfig(BaseModel):
     # standard function; classic nZEDb/Newznab indexers (drunkenSlug, altHUB)
     # only implement "get".
     download_function: Literal["getnzb", "get"] = Field(default="getnzb", alias="downloadFunction")
-    search_types: list[str] = Field(default_factory=lambda: ["search"], alias="searchTypes")
+    search_types: list[str] = Field(
+        default_factory=lambda: ["search", "tvsearch", "movie", "music", "book"],
+        alias="searchTypes",
+    )
     categories: list[int] | None = Field(default=None, alias="categories")  # None -> all
     proxy_url: str | None = Field(default=None, alias="proxyUrl")  # per-indexer override
 

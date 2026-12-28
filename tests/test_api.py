@@ -561,6 +561,101 @@ def test_tvsearch_with_only_tvdbid_is_accepted_and_forwarded(client, sample_rss)
     assert slug_params.get("t") == "search"
 
 
+@pytest.mark.parametrize(
+    ("params", "expected_t", "expected_params"),
+    [
+        (
+            {"t": "tvsearch", "tvdbid": "75299", "season": "2", "ep": "10", "apikey": KEY},
+            "tvsearch",
+            {"tvdbid": "75299", "season": "2", "ep": "10"},
+        ),
+        (
+            {"t": "movie", "imdbid": "0111161", "apikey": KEY},
+            "movie",
+            {"imdbid": "0111161"},
+        ),
+    ],
+)
+@respx.mock
+def test_indexer_without_search_types_receives_native_function(
+    tmp_path, fake_redis, sample_rss, params, expected_t, expected_params
+):
+    """An indexer without an explicit searchTypes list supports every function."""
+    (tmp_path / "indexers.yaml").write_text(
+        "indexers:\n"
+        "  - name: defaultsearch\n"
+        "    host: https://defaultsearch.example.com\n"
+        "    apiPath: /api\n"
+        "    apiKeyRef: ds_key\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api-keys.yaml").write_text(
+        "apiKeys:\n  ds_key: ds-secret\nhydraApiKeys:\n  - test-key\n",
+        encoding="utf-8",
+    )
+    settings = AppSettings(
+        indexers_file=str(tmp_path / "indexers.yaml"),
+        api_keys_file=str(tmp_path / "api-keys.yaml"),
+        log_level="CRITICAL",
+        nzb_token_signing_key="test-signing-key-0123456789abcdef",
+    )
+    search_app = create_app(settings, redis_client=fake_redis)
+    route = respx.get("https://defaultsearch.example.com/api").mock(
+        return_value=httpx.Response(200, text=sample_rss)
+    )
+
+    with TestClient(search_app) as search_client:
+        response = search_client.get(API, params=params)
+
+    assert response.status_code == 200
+    assert route.call_count == 1
+    upstream_params = route.calls[0].request.url.params
+    assert upstream_params.get("t") == expected_t
+    for name, value in expected_params.items():
+        assert upstream_params.get(name) == value
+
+
+@respx.mock
+def test_restricted_search_types_still_downgrades_tvsearch(tmp_path, fake_redis, sample_rss):
+    """An explicit searchTypes: [search] still forces t=search for tvsearch."""
+    (tmp_path / "indexers.yaml").write_text(
+        "indexers:\n"
+        "  - name: restricted\n"
+        "    host: https://restricted.example.com\n"
+        "    apiPath: /api\n"
+        "    apiKeyRef: restricted_key\n"
+        "    searchTypes: [search]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api-keys.yaml").write_text(
+        "apiKeys:\n  restricted_key: restricted-secret\nhydraApiKeys:\n  - test-key\n",
+        encoding="utf-8",
+    )
+    settings = AppSettings(
+        indexers_file=str(tmp_path / "indexers.yaml"),
+        api_keys_file=str(tmp_path / "api-keys.yaml"),
+        log_level="CRITICAL",
+        nzb_token_signing_key="test-signing-key-0123456789abcdef",
+    )
+    restricted_app = create_app(settings, redis_client=fake_redis)
+    route = respx.get("https://restricted.example.com/api").mock(
+        return_value=httpx.Response(200, text=sample_rss)
+    )
+
+    with TestClient(restricted_app) as restricted_client:
+        response = restricted_client.get(
+            API,
+            params={"t": "tvsearch", "tvdbid": "75299", "season": "2", "ep": "10", "apikey": KEY},
+        )
+
+    assert response.status_code == 200
+    upstream_params = route.calls[0].request.url.params
+    assert upstream_params.get("t") == "search"
+    assert upstream_params.get("tvdbid") == "75299"
+    assert upstream_params.get("season") == "2"
+    assert upstream_params.get("ep") == "10"
+
+
 def test_tvsearch_without_query_or_id_yields_200(client):
     response = client.get(API, params={"t": "tvsearch", "apikey": KEY})
 
@@ -2353,6 +2448,27 @@ def test_search_debug_logs_start_end_and_per_indexer_outcome(client, sample_rss,
         for secret in (KEY, "geek-secret", "slug-secret"):
             assert secret not in message
         assert not re.search(r"apikey=(?!REDACTED)[^&\s,;)\]]+", message, re.IGNORECASE)
+
+
+@respx.mock
+def test_search_function_downgrade_logs_debug_line(client, sample_rss, caplog):
+    caplog.set_level(logging.DEBUG, logger="stateless_hydra.api.routes")
+    respx.get(GEEK).mock(return_value=httpx.Response(200, text=sample_rss))
+    respx.get(SLUG).mock(return_value=httpx.Response(200, text=_slug_rss(sample_rss)))
+
+    response = client.get(API, params={"t": "tvsearch", "tvdbid": "75299", "apikey": KEY})
+
+    assert response.status_code == 200
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "stateless_hydra.api.routes"
+    ]
+    assert "indexer=slug function=tvsearch -> search (not in searchTypes)" in messages
+    assert not any("indexer=nzbgeek function=tvsearch" in message for message in messages)
+    for message in messages:
+        for secret in (KEY, "geek-secret", "slug-secret"):
+            assert secret not in message
 
 
 @respx.mock

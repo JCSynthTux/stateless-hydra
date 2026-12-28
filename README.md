@@ -215,7 +215,7 @@ Top-level shape: `{ indexers: [ ... ] }`.
 | `resetTimezone` | `UTC` | IANA timezone for `resetTime` (validated). |
 | `timeoutSeconds` | `30.0` | Upstream request timeout. |
 | `cacheTtlSeconds` | `null` | Per-indexer cache TTL; `null` = global default, `<= 0` disables. |
-| `searchTypes` | `["search"]` | Any of `search`, `tvsearch`, `movie`, `music`, `book`. |
+| `searchTypes` | `["search", "tvsearch", "movie", "music", "book"]` | Any of `search`, `tvsearch`, `movie`, `music`, `book`. |
 | `categories` | `null` (all) | List of Newznab category ids to search. |
 | `proxyUrl` | `null` | Per-indexer proxy; overrides `global_proxy_url` (same supported schemes). |
 | `forceGetnzbRebuild` | `false` | Force the rebuild path (`t=<downloadFunction>&id=<guid>`) even when the guid is a URL. Set `true` when a URL-shaped guid points at a details page rather than the `.nzb` (see [NZB download resolution](#nzb-download-resolution)). |

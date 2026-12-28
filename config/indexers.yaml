@@ -18,7 +18,7 @@
 #   resetTimezone    IANA timezone for resetTime         (default: UTC)
 #   timeoutSeconds   upstream request timeout            (default: 30.0)
 #   cacheTtlSeconds  per-indexer cache TTL; null=global default, <=0=disable
-#   searchTypes      subset of [search, tvsearch, movie, music, book]
+#   searchTypes      subset of [search, tvsearch, movie, music, book] (default: [search, tvsearch, movie, music, book])
 #   categories       list of Newznab category ids; omit for all
 #   proxyUrl         per-indexer proxy override; omit to use global_proxy_url
 #   forceGetnzbRebuild  force the rebuild path even for URL-shaped guids

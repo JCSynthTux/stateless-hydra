@@ -201,10 +201,22 @@ def test_indexer_defaults_applied(tmp_path):
     assert indexer.reset_timezone == "UTC"
     assert indexer.timeout_seconds == 30.0
     assert indexer.cache_ttl_seconds is None
-    assert indexer.search_types == ["search"]
+    assert indexer.search_types == ["search", "tvsearch", "movie", "music", "book"]
     assert indexer.categories is None
     assert indexer.proxy_url is None
     assert indexer.force_getnzb_rebuild is False
+
+
+def test_explicit_search_types_overrides_default(tmp_path):
+    path = _write(
+        tmp_path,
+        "indexers.yaml",
+        "indexers:\n  - name: restricted\n    host: https://api.example.invalid\n"
+        "    apiKeyRef: restricted\n    searchTypes: [search]\n",
+    )
+    indexer = load_indexers(path)[0]
+
+    assert indexer.search_types == ["search"]
 
 
 def test_unknown_top_level_keys_are_ignored(tmp_path):

@@ -465,6 +465,12 @@ async def _query_indexer(
         effective = function
     elif client.supports("search"):
         effective = "search"
+        logger.debug(
+            "indexer=%s function=%s -> %s (not in searchTypes)",
+            name,
+            function,
+            effective,
+        )
     else:
         return IndexerSearchResult()
 
