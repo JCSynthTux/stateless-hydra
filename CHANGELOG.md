@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v0.5.6 (2026-12-28)
+
+### Bug Fixes
+
+- **indexers**: Keep tvsearch and movie for unconfigured indexers
+  ([`15d3517`](https://github.com/JCSynthTux/stateless-hydra/commit/15d35179ecb91037a2d936300af3ee7c52da4b54))
+
+Indexers without an explicit searchTypes list defaulted to supporting only "search", so tvsearch and
+  movie requests were downgraded to t=search upstream while tvdbid/season/ep were still forwarded.
+  The indexers ignored those parameters and returned unfiltered listings.
+
+Default to the standard Newznab search functions (search, tvsearch, movie, music, book); an explicit
+  searchTypes list still overrides. Log a DEBUG line when a downgrade happens.
+
+
 ## v0.5.5 (2026-12-27)
 
 ### Bug Fixes
